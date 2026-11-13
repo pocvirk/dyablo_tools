@@ -17,8 +17,9 @@ matplotlib.use("agg")
 import matplotlib.pyplot as plt
 from scipy.spatial import cKDTree
 
-from .run import MPC, MYR
+from .run import MPC, MYR, MP
 from . import flows
+from . import raytrace
 from .rc import dashboard_tools_galaxies as dbtg
 
 FOF_IN = """{root}
@@ -99,6 +100,31 @@ def fesc_r200(run, grid_file, aexp, centres, r200, ndot_int, cc, tree):
     return out
 
 
+def fesc_raytrace(run, grid_file, aexp, cc, tree, centres, r200, spos, ndot_star, allstarinds, nside=12):
+    """ray-traced photon-weighted fesc through R200 per halo (raytrace.py): HEALPix control points on the R200 sphere,
+    transmission exp(-sigma_N N_HI) from every star, weighted by the stars' photon rates."""
+    d = run.read_grid(grid_file, ["rho", "rho_HII"])
+    nhi = np.maximum(d["rho"] - d["rho_HII"], 0) / MP / aexp**3 * 1e-6          # physical cm^-3 (H only, as dyablo)
+    tocm = aexp * MPC * 100                                                    # comoving Mpc -> physical cm
+    sig = run.sigma_n * 1e4                                                    # cm^2, grey (same opacity as the M1 solver)
+    dirs = raytrace.healpix_dirs(nside)
+    L = run.lbox_mpc
+    dxc = run.lbox_mpc / (run.bx * 2.0**d["level"].min())
+    out = np.full(len(r200), np.nan)
+    for k, ii in enumerate(allstarinds):
+        ii = np.asarray(ii, dtype=int)
+        if ii.size == 0 or ndot_star[ii].sum() <= 0:
+            continue
+        dx0 = d["dx"][tree.query(centres[k])[1]]
+        half = r200[k] + 2 * dx0
+        idx = np.array(tree.query_ball_point(centres[k], np.sqrt(3) * half + dxc), dtype=int)
+        rc = (cc[idx] - centres[k] + 0.5 * L) % L - 0.5 * L
+        rs = (spos[ii] - centres[k] + 0.5 * L) % L - 0.5 * L
+        out[k], _ = raytrace.fesc_halo(rc * tocm, d["dx"][idx] * tocm, nhi[idx], rs * tocm, ndot_star[ii],
+                                       r200[k] * tocm, sig, dirs, half=half * tocm)
+    return out
+
+
 def analyse_snapshot(run, it, grid_file, particle_file, outdir, plotdir, simname, fof_exe=None, fof_dir=None,
                      fof_launcher="", b=0.15, nmin=20, minf=1e7, star_Z=0.05, sigma8=0.8344, ns=0.9624):
     a = run.snapshot_aexp(grid_file)
@@ -145,6 +171,13 @@ def analyse_snapshot(run, it, grid_file, particle_file, outdir, plotdir, simname
         fesc = fesc_r200(run, grid_file, a, centres, r200, ndot, cc, tree)
     else:
         print("  no fx_rad/fy_rad/fz_rad in this snapshot: fesc skipped")
+    fesc_rt = np.full(len(hm), np.nan)
+    try:
+        if cc is None:
+            cc, tree = cell_tree(run, grid_file)
+        fesc_rt = fesc_raytrace(run, grid_file, a, cc, tree, centres, r200, spos, ndot_star, allstarinds)
+    except ImportError as e:
+        print(f"  ray-traced fesc skipped ({e})")
 
     # gas inflow / outflow through 0.5 and 1 R200
     fracs = (0.5, 1.0)
@@ -163,12 +196,17 @@ def analyse_snapshot(run, it, grid_file, particle_file, outdir, plotdir, simname
         print("  no gas velocities (snapshot or same-iteration checkpoint): flows skipped")
 
     cat = np.column_stack([halos[hind, 0], centres, hm.value, r200, [len(i) for i in allstarinds], mstar,
-                           np.where(mags > -99, mags, np.nan), ndot, fesc, inflow, outflow])
+                           np.where(mags > -99, mags, np.nan), ndot, fesc, inflow, outflow, fesc_rt])
     np.savetxt(os.path.join(outdir, f"halos_iter{it:07d}.txt"), cat,
                header=f"{simname} iter {it} z={z:.4f}: fof_dyablo b={b}, Mh>{minf:g} Msun, stars within R200\n"
                       "fof_id x y z[cMpc] Mh[Msun] R200[cMpc] nstar Mstar_now[Msun] M_AB1600 Ndot_int[1/s] fesc_R200 "
-                      "inflow_0.5R200 inflow_R200 outflow_0.5R200 outflow_R200 [Msun/yr; nan: r < 3 dx]",
+                      "inflow_0.5R200 inflow_R200 outflow_0.5R200 outflow_R200 [Msun/yr; nan: r < 3 dx] fesc_RT_R200",
                fmt="%.6e")
+    # data for multi-run overlays (compare_dashboard.py): CSFRD, UV LF, halo SFH
+    np.savez_compressed(os.path.join(outdir, f"galaxies_iter{it:07d}.npz"), z=z, cuage=cuage.to_value(u.Myr),
+                        boxh=boxh, H0=run.H0, sage=sage, sm_init=sm_init, mags=mags, hm=hm.value,
+                        sfr10=np.array([sm_init[np.asarray(ii, dtype=int)][sage[np.asarray(ii, dtype=int)] < 10].sum()
+                                        for ii in allstarinds]) / 1e7)
     plot_smhm_fesc(cat, z, run, plotdir, simname)
     return cat
 
@@ -279,6 +317,15 @@ def plot_smhm_fesc(cat, z, run, plotdir, simname):
         ax[1].axhline(glob_f, color="C3", lw=1, label=f"global {glob_f:.3f}")
     else:
         ax[1].text(0.5, 0.5, "no RT flux fields in snapshot", ha="center", transform=ax[1].transAxes)
+    if cat.shape[1] > 15 and np.isfinite(cat[:, 15]).any():
+        frt = cat[:, 15]; g_ = np.isfinite(frt) & (ndot > 0)
+        ax[1].semilogx(mh[g_], frt[g_], "x", ms=4, color="C4", alpha=0.6, label="ray-traced (HEALPix, R200)")
+        fm = []
+        for lo, hi in zip(bins[:-1], bins[1:]):
+            k = g_ & (mh >= lo) & (mh < hi)
+            fm.append(np.sum(frt[k] * ndot[k]) / np.sum(ndot[k]) if k.any() else np.nan)
+        glob_rt = np.sum(frt[g_] * ndot[g_]) / np.sum(ndot[g_])
+        ax[1].semilogx(c, fm, "-s", color="C4", ms=4, label=f"ray-traced photon-weighted (global {glob_rt:.3f})")
     ax[1].set_ylim(-0.1, 1.2)
     ax[1].set_xlabel(r"$M_h$ [M$_\odot$]"); ax[1].set_ylabel(r"$f_{\rm esc}(R_{200})$")
     ax[1].set_title(f"ionizing escape fraction z={z:.2f}"); ax[1].legend(fontsize=8); ax[1].grid(alpha=0.3)
