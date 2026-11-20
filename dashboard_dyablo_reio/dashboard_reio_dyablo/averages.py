@@ -10,6 +10,10 @@ reads the new snapshots. Columns:
   - S: intrinsic ionizing photon rate of the box (photons/s): source_model = constant: spawn_rate x mass of stars younger
     than t_life (src field); source_model = bpass: integral of the photon rate density src_ndot
   - T: volume-weighted temperature (K) when the snapshot has the fields for it, else NaN
+
+(2026-11-20) If the run wrote a runtime averages file (dyablo [run] dump_averages = true -> <outputDir>/averages.txt, one row
+per time step, AveragesLogger), it is used instead: snapshots are read only for the part of the run it does not cover
+(a run switched to dump_averages after its start).
 """
 import os
 
@@ -52,12 +56,50 @@ def _averages_row(run, it, grid_file):
     return [r[c] for c in COLUMNS]
 
 
+RUNTIME_HEADER = "# aexp one nH x xnH T Gamma S num_stars Gamma_ion f_ion heat lmax ncells iter"
+
+
+def runtime_averages(run):
+    """the run's runtime averages.txt (dyablo AveragesLogger) as rows in COLUMNS order, or None.
+    Duplicate iterations (a restart that redid some steps) keep the last row written."""
+    for d in dict.fromkeys([getattr(run, "outdir", run.rundir), run.rundir]):
+        f = os.path.join(d, "averages.txt")
+        if not os.path.exists(f):
+            continue
+        with open(f) as fh:
+            if not fh.readline().startswith(RUNTIME_HEADER):     # e.g. a RAMSES-cudaton averages.txt
+                continue
+        t = np.atleast_2d(np.loadtxt(f, comments="#"))
+        if t.size == 0:
+            return None
+        names = RUNTIME_HEADER[2:].split()
+        c = {n: t[:, i] for i, n in enumerate(names)}
+        _, last = np.unique(c["iter"][::-1], return_index=True)   # last occurrence of each iteration
+        k = len(t) - 1 - last
+        k = k[np.argsort(c["iter"][k])]
+        nh = c["nH"][k]
+        return np.column_stack([c["iter"][k], c["aexp"][k], 1 / c["aexp"][k] - 1, c["x"][k],
+                                np.where(nh > 0, c["xnH"][k] / np.where(nh > 0, nh, 1), np.nan), nh, c["xnH"][k],
+                                c["Gamma"][k], c["Gamma_ion"][k], c["f_ion"][k], c["S"][k], c["T"][k]])
+    return None
+
+
 def compute_averages(run, outdir, stride=1, nproc=1, verbose=True):
-    """averages table (structured numpy array), reusing the per-snapshot cache.
-    The pass is I/O bound (~13 s per 50M-cell snapshot on one Lustre OST): nproc > 1 reads snapshots in parallel."""
+    """averages table (structured numpy array): the run's runtime averages.txt when it exists (one row per step), else
+    one row per snapshot, reusing the per-snapshot cache.
+    The snapshot pass is I/O bound (~13 s per 50M-cell snapshot on one Lustre OST): nproc > 1 reads snapshots in parallel."""
+    rt = runtime_averages(run)
+    snaps = run.snapshots()[::stride]
+    if rt is not None:
+        a0, it0 = rt[0, 1], rt[0, 0]
+        snaps = [s for s in snaps if s[0] < it0]       # by iteration: the dashboard's snapshot aexp differs from the code's by ~1e-6
+        if verbose:
+            print(f"  runtime averages.txt: {len(rt)} steps from a = {a0:.5f}; {len(snaps)} earlier snapshots read for the start",
+                  flush=True)
+    elif verbose:
+        print("  no runtime averages.txt ([run] dump_averages): IGM history from the snapshots (coarser sampling)", flush=True)
     cache = os.path.join(outdir, "averages")
     os.makedirs(cache, exist_ok=True)
-    snaps = run.snapshots()[::stride]
     cached = lambda it, g: os.path.join(cache, f"iter{it:07d}.csv")  # noqa: E731
     todo = [(it, g) for it, g, _ in snaps
             if not (os.path.exists(cached(it, g)) and os.path.getmtime(cached(it, g)) > os.path.getmtime(g))]
@@ -76,7 +118,9 @@ def compute_averages(run, outdir, stride=1, nproc=1, verbose=True):
     for it, g, _ in snaps:
         r = np.genfromtxt(cached(it, g), delimiter=",", names=True)
         rows.append([float(r[c]) for c in COLUMNS])
-    tab = np.array(rows)
+    tab = np.array(rows).reshape(-1, len(COLUMNS))
+    if rt is not None:
+        tab = np.vstack([tab, rt])
     out = np.zeros(len(tab), dtype=[(c, float) for c in COLUMNS])
     for i, c in enumerate(COLUMNS):
         out[c] = tab[:, i]
