@@ -128,7 +128,59 @@ def compute_averages(run, outdir, stride=1, nproc=1, verbose=True):
     return out
 
 
-def plot_averages(av, plotdir, simname):
+# (2026-11-23, PO) Gamma of ionized regions = average over cells with x_HII > 0.99 (Gamma_ion above uses x_HII > 0.5, as
+# does the runtime AveragesLogger). Read from the snapshots (rho, rho_HII, e_rad only), cached per snapshot in
+# <out>/gamma_x0.99/iterNNNNNNN.csv, table in <out>/gamma_ion_x0.99.txt.
+XCUT_GAMMA = 0.99
+GAMMA_COLUMNS = ["iter", "aexp", "z", "Gamma_ion", "f_ion"]
+
+
+def _gamma_row(run, it, grid_file, xcut):
+    a = run.snapshot_aexp(grid_file)
+    d = run.read_grid(grid_file, ["rho", "rho_HII", "e_rad"])
+    v = d["vol"]
+    ion = d["rho_HII"] / d["rho"] > xcut
+    gam = run.sigma_n * run.c_rad * d["e_rad"] / a**3
+    return [it, a, 1 / a - 1, np.sum(gam[ion] * v[ion]) / v[ion].sum() if ion.any() else 0.0, v[ion].sum() / v.sum()]
+
+
+def gamma_ion_history(run, outdir, xcut=XCUT_GAMMA, stride=1, nproc=1, verbose=True):
+    """Gamma_HI averaged over cells with x_HII > xcut, one row per snapshot (structured array, GAMMA_COLUMNS)."""
+    snaps = run.snapshots()[::stride]
+    cache = os.path.join(outdir, f"gamma_x{xcut:g}")
+    os.makedirs(cache, exist_ok=True)
+    cached = lambda it: os.path.join(cache, f"iter{it:07d}.csv")  # noqa: E731
+    todo = [(it, g) for it, g, _ in snaps if not (os.path.exists(cached(it)) and os.path.getmtime(cached(it)) > os.path.getmtime(g))]
+    if todo:
+        if nproc > 1:
+            from multiprocessing import Pool
+            with Pool(min(nproc, len(todo))) as pool:
+                rows = pool.starmap(_gamma_row, [(run, it, g, xcut) for it, g in todo])
+        else:
+            rows = [_gamma_row(run, it, g, xcut) for it, g in todo]
+        for (it, g), row in zip(todo, rows):
+            np.savetxt(cached(it), [row], delimiter=",", header=",".join(GAMMA_COLUMNS), comments="")
+        if verbose:
+            print(f"  Gamma (x_HII > {xcut:g}): {len(todo)} new snapshots", flush=True)
+    tab = np.array([np.loadtxt(cached(it), delimiter=",", skiprows=1) for it, g, _ in snaps]).reshape(-1, len(GAMMA_COLUMNS))
+    np.savetxt(os.path.join(outdir, f"gamma_ion_x{xcut:g}.txt"), tab, header=" ".join(GAMMA_COLUMNS), fmt="%.6e")
+    out = np.zeros(len(tab), dtype=[(c, float) for c in GAMMA_COLUMNS])
+    for i, c in enumerate(GAMMA_COLUMNS):
+        out[c] = tab[:, i]
+    return out
+
+
+GAMMA_NOTE = (rf"$\Gamma$ of ionized regions: solid = mean over cells with $x_{{HII}} > {XCUT_GAMMA:g}$, "
+              r"dashed = $\Gamma_V / x_{HII,V}$")
+
+
+def gamma_ratio(av):
+    """(z, Gamma_V / xHII_V): the ramses-cudaton estimate of Gamma in ionized regions (Gamma ~ 0 in neutral cells)."""
+    ok = (av["xHII_V"] > 0) & (av["Gamma_V"] > 0)
+    return av["z"][ok], av["Gamma_V"][ok] / av["xHII_V"][ok]
+
+
+def plot_averages(av, plotdir, simname, gam=None):
     """the ramses-cudaton dashboard IGM plots, fed with dyablo averages."""
     from .rc import dashboard_tools_averages as dbt
     z = av["z"]
@@ -140,7 +192,12 @@ def plot_averages(av, plotdir, simname):
     dbt.plotxhi(z, 1 - av["xHII_V"], dir=plotdir, simname=simname)
     dbt.plotxhii(z, av["xHII_V"], dir=plotdir, simname=simname)
     dbt.plotJ21(z, J, av["xHII_V"], dir=plotdir, simname=simname)
-    dbt.plotgamma(z, J, av["xHII_V"], dir=plotdir, simname=simname)
+    zr, gr = gamma_ratio(av)
+    if gam is not None and (gam["f_ion"] > 0).any():     # Gamma of ionized regions, x_HII > XCUT_GAMMA (snapshots), solid
+        g = gam[gam["f_ion"] > 0]
+        dbt.plotgamma(g["z"], g["Gamma_ion"] / K, np.ones(len(g)), dir=plotdir, simname=simname, note=GAMMA_NOTE, z2=zr, gamma2=gr)
+    else:
+        dbt.plotgamma(zr, gr / K, np.ones(len(zr)), dir=plotdir, simname=simname, note=r"$\Gamma_V / x_{HII,V}$ only (no snapshot pass)")
     if np.isfinite(av["T"]).any():
         dbt.plotTemp(z, av["T"], dir=plotdir, simname=simname)
     # dbt.plottaues divides xnH by 0.76/0.82 to add HeII electrons to an H-only n_e. dyablo's n_H = rho/m_p counts

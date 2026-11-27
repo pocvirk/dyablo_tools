@@ -254,11 +254,12 @@ def magpop(masses,ages,Zs,mag_age_Z):
     res=-2.5*np.log10(res)
     return res
 
-def computeallmags(starmass,starage,starZ,allstarinds,initial_mass=None) :
+def computeallmags(starmass,starage,starZ,allstarinds,initial_mass=None,mag_file=None) :
     """returns for mags for all haloes
     allstarinds is a list of lists.
     Each element is the list of stars within R200
     initial_mass: per-star initial masses; default starmass/0.8 (eta_sn=0.2 already returned, as in ramses-cudaton)
+    mag_file: M_AB1600 table (layout of aux/src_files/*emissivites_mags_betas.txt); None: the default SSP M_max=100 table
     """
     if initial_mass is None:
         initial_mass = starmass/0.8
@@ -269,7 +270,8 @@ def computeallmags(starmass,starage,starZ,allstarinds,initial_mass=None) :
     halo_stellar_mass=np.full(Nhalo,-100.)
 
 
-    [mag_age_Z,contbetahigh_age_Z,contbetalow_age_Z,beta_age_Z]=gen_age_Z_interpolator()
+    # mag_file: table in the same layout (e.g. the run's own emissivity_file in REDS_src_files); default: SSP M_max 100
+    [mag_age_Z,contbetahigh_age_Z,contbetalow_age_Z,beta_age_Z]=(gen_age_Z_interpolator(mag_file) if mag_file else gen_age_Z_interpolator())
     print('done recovering age-z-mags table')
 
     for i in range(Nhalo):

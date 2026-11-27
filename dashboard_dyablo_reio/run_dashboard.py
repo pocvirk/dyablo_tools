@@ -32,7 +32,8 @@ def _savefig_pdf_png(fname, *args, **kw):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("rundir")
+    p.add_argument("rundir", help="dyablo run directory, or the RAMSES-RT run directory with --ref")
+    p.add_argument("--ref", help="RAMSES-RT run: dyablo run directory to take the emission model / c_rad from (ramses_run.py)")
     p.add_argument("--out", help="output directory (default <rundir>/dashboard)")
     p.add_argument("--name", help="simulation name in legends (default: output prefix)")
     p.add_argument("--ini", help="config file (default <rundir>/last.ini)")
@@ -51,7 +52,11 @@ def main():
     p.add_argument("--ns", type=float, default=0.9624, help="n_s of the ICs, for the HMF theory curves")
     args = p.parse_args()
 
-    run = DyabloRun(args.rundir, ini=args.ini)
+    if args.ref:
+        from dashboard_reio_dyablo.ramses_run import RamsesRun
+        run = RamsesRun(args.rundir, args.ref, out=args.out, name=args.name)
+    else:
+        run = DyabloRun(args.rundir, ini=args.ini)
     name = args.name or run.prefix
     out = os.path.abspath(args.out or os.path.join(run.rundir, "dashboard"))
     plotdir = os.path.join(out, "PDFs") + "/"
@@ -60,8 +65,10 @@ def main():
     print(run.summary(), flush=True)
 
     print("IGM averages", flush=True)
-    av = averages.compute_averages(run, out, stride=args.stride, nproc=args.nproc)
-    averages.plot_averages(av, plotdir, name)
+    # RAMSES reader already uses a process pool per snapshot (RAMSES_READ_NPROC); pools cannot nest
+    av = averages.compute_averages(run, out, stride=args.stride, nproc=1 if args.ref else args.nproc)
+    gam = averages.gamma_ion_history(run, out, stride=args.stride, nproc=1 if args.ref else args.nproc)
+    averages.plot_averages(av, plotdir, name, gam=gam)
 
     if not args.no_galaxies:
         snaps = [s for s in run.snapshots() if s[2]]
@@ -70,6 +77,8 @@ def main():
         else:
             snaps = snaps[-1:]
         for it, g, part in snaps:
+            if args.ref:
+                part = run.write_particles(it)
             print(f"galaxies iter {it}", flush=True)
             galaxies.analyse_snapshot(run, it, g, part, out, plotdir, name, fof_exe=args.fof_exe,
                                       fof_launcher=args.fof_launcher, b=args.fof_b, nmin=args.fof_nmin,

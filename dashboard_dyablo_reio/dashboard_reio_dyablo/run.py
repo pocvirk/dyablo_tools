@@ -42,6 +42,11 @@ def _strip(v):
     return v.split(";")[0].strip()
 
 
+def _num(v):
+    """leading number of an ini value; unused keys keep their unconverted unit string in last.ini (e.g. '50000 K')"""
+    return float(str(v).split()[0])
+
+
 class DyabloRun:
     def __init__(self, rundir, ini=None, logs=None):
         self.rundir = os.path.abspath(rundir)
@@ -79,15 +84,17 @@ class DyabloRun:
                                    Tcmb0=0 * u.K, Om0=self.om, Ob0=self.ob)
 
         # RT / stars (code units in last.ini)
-        self.c_rad = float(g("rad", "c_rad")) * self.l_unit / self.t_unit                 # m/s
-        self.temp_bb = float(g("rad", "temp_black_body", 1e5))
-        self.spawn_rate = float(g("rad", "spawn_rate")) / self.t_unit * MSUN                 # photons/s/Msun
-        self.t_life = float(g("rad", "t_life_star")) * self.t_unit / MYR                     # Myr
+        self.c_rad = _num(g("rad", "c_rad")) * self.l_unit / self.t_unit                 # m/s
+        self.temp_bb = _num(g("rad", "temp_black_body", 1e5))
+        self.spawn_rate = _num(g("rad", "spawn_rate", "nan")) / self.t_unit * MSUN          # photons/s/Msun (nan: no RT)
+        self.t_life = _num(g("rad", "t_life_star", "nan")) * self.t_unit / MYR              # Myr
         self.eta_sn = float(g("star_feedback", "eta_snii", 0.0))
         self.t_sn = float(g("star_feedback", "t_snii", 0.0)) * self.t_unit / MYR             # Myr
         self.epsilon_star = float(g("star_formation", "epsilon_star", "nan"))
         # stellar emission: [rad] source_model = constant (spawn_rate for t_life_star) or bpass (emissivity table)
         self.source_model = g("rad", "source_model", "constant")
+        if g("rad", "update", "none") == "none":      # no RT (e.g. hydro tests): emission keys unused / unconverted
+            self.source_model = "none"
         if self.source_model == "bpass":
             self.emissivity_file = g("rad", "emissivity_file")
             self.emissivity_Z = float(g("rad", "emissivity_z", 0.001))

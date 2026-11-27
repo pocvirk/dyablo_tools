@@ -205,7 +205,7 @@ def plotJ21(z,J,xHII,dir='./PS/',simname='CoDa III',nodisp=1):
     if(nodisp==0): plt.show()
     plt.close()
     
-def plotgamma(z,J,xHII,dir='./PS/',simname='CoDa III',nodisp=1):
+def plotgamma(z,J,xHII,dir='./PS/',simname='CoDa III',nodisp=1,note=None,z2=None,gamma2=None):   # 2026-11-23: note = title; z2, gamma2 [s^-1]: 2nd estimate, dashed (gid 'alt')
         # check how J21 is computed in aton => should provide an easy way to extract photon density from that
     # => should provide clean, easy way to compute gamma as photd*c*cross-section
     # in aton, photd = 6.326e22 * J21
@@ -228,6 +228,8 @@ def plotgamma(z,J,xHII,dir='./PS/',simname='CoDa III',nodisp=1):
 
     gamma=J* 6.38e22*3.e8*2.493e-22 
     plt.plot(z,np.log10(gamma/xHII),label=r"$\mathrm{"+simname+"}$",color='black')
+    if z2 is not None:
+        plt.plot(z2,np.log10(gamma2),ls='--',lw=1,color='black',label='_nolegend_',gid='alt')
 
     zcal11=[5.,6.]                                                                                                                 
     lgammacal11=[-12.15,-12.84] # loggamma calverley 2011
@@ -265,6 +267,7 @@ def plotgamma(z,J,xHII,dir='./PS/',simname='CoDa III',nodisp=1):
     plt.xlabel(r"$\mathrm{redshift} \, z$",fontsize=15)
     plt.ylabel(r"$\mathrm{log_{10}(\Gamma[s^{-1}])}$",fontsize=15)
     plt.legend()
+    if note: plt.title(note,fontsize=11)
 
     plt.savefig(dir+'gamma.pdf')
     if(nodisp==0): plt.show()
