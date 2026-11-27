@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 from scipy.spatial import cKDTree
 
 from .run import MPC, MYR, MSUN, KMS_MPC_PER_MYR
+from . import parallel
 
 YR = MYR * 1e-6
 GAS_FIELDS = ["rho", "rho_vx", "rho_vy", "rho_vz"]
@@ -60,9 +61,35 @@ def halo_velocities(run, particle_file, centres, r200):
     return out
 
 
+def _halo_flows_one(k, d, cc, tree, L, lt, Ha, aexp, vgas, mass, centres, r200, vhalo, fracs):
+    nf = len(fracs)
+    inf_, out_, unr = np.full(nf, np.nan), np.full(nf, np.nan), np.zeros(nf, dtype=bool)
+    dxc = d["dx"][tree.query(centres[k])[1]]
+    for j, fr in enumerate(fracs):
+        r = fr * r200[k]
+        w = max(2 * dxc, 0.2 * r)
+        idx = np.array(tree.query_ball_point(centres[k], r + 0.5 * w), dtype=int)
+        if idx.size == 0:
+            continue
+        dr = (cc[idx] - centres[k] + 0.5 * L) % L - 0.5 * L
+        rr = np.sqrt(np.sum(dr**2, axis=1))
+        sh = rr >= r - 0.5 * w
+        i, dr, rr = idx[sh], dr[sh], rr[sh]
+        if i.size == 0:
+            continue
+        vpec = np.sum((vgas[i] - vhalo[k]) * dr, axis=1) / rr * lt / aexp        # m/s
+        vr = vpec + Ha * aexp * rr * MPC                                        # + Hubble flow
+        flux = mass[i] * vr / (w * aexp * MPC) * YR                             # Msun/yr
+        inf_[j] = -np.sum(flux[vr < 0])
+        out_[j] = np.sum(flux[vr > 0])
+        unr[j] = r < 3 * dxc
+    return inf_, out_, unr
+
+
 def halo_flows(run, d, cc, tree, aexp, centres, r200, vhalo, fracs=(0.5, 1.0)):
     """inflow and outflow rates (Msun/yr) through r = frac x R200: arrays (nhalo, len(fracs)) each, plus a flag
-    (nhalo, len(fracs)) True when the shell is less than 3 cells wide in radius (r < 3 dx)."""
+    (nhalo, len(fracs)) True when the shell is less than 3 cells wide in radius (r < 3 dx).
+    2026-11-27: halos in parallel (parallel.pmap)."""
     L = run.lbox_mpc
     lt = run.l_unit / run.t_unit                                 # code velocity -> m/s
     Ha = run.cosmo.H(1 / aexp - 1).value * KMS_MPC_PER_MYR / MYR   # 1/s
@@ -71,26 +98,10 @@ def halo_flows(run, d, cc, tree, aexp, centres, r200, vhalo, fracs=(0.5, 1.0)):
     nf = len(fracs)
     inflow, outflow = np.full((len(r200), nf), np.nan), np.full((len(r200), nf), np.nan)
     unresolved = np.zeros((len(r200), nf), dtype=bool)
-    for k in range(len(r200)):
-        dxc = d["dx"][tree.query(centres[k])[1]]
-        for j, fr in enumerate(fracs):
-            r = fr * r200[k]
-            w = max(2 * dxc, 0.2 * r)
-            idx = np.array(tree.query_ball_point(centres[k], r + 0.5 * w), dtype=int)
-            if idx.size == 0:
-                continue
-            dr = (cc[idx] - centres[k] + 0.5 * L) % L - 0.5 * L
-            rr = np.sqrt(np.sum(dr**2, axis=1))
-            sh = rr >= r - 0.5 * w
-            i, dr, rr = idx[sh], dr[sh], rr[sh]
-            if i.size == 0:
-                continue
-            vpec = np.sum((vgas[i] - vhalo[k]) * dr, axis=1) / rr * lt / aexp        # m/s
-            vr = vpec + Ha * aexp * rr * MPC                                        # + Hubble flow
-            flux = mass[i] * vr / (w * aexp * MPC) * YR                             # Msun/yr
-            inflow[k, j] = -np.sum(flux[vr < 0])
-            outflow[k, j] = np.sum(flux[vr > 0])
-            unresolved[k, j] = r < 3 * dxc
+    res = parallel.pmap(_halo_flows_one, range(len(r200)), (d, cc, tree, L, lt, Ha, aexp, vgas, mass, centres, r200,
+                                                            vhalo, fracs), cost=r200**3)
+    for k, (a_, b_, c_) in res.items():
+        inflow[k], outflow[k], unresolved[k] = a_, b_, c_
     return inflow, outflow, unresolved
 
 

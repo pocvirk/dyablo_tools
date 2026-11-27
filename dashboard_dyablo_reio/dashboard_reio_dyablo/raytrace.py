@@ -55,7 +55,9 @@ def fesc_halo(rel_cells, dx_cells, nhi_cells, rel_stars, w_stars, r200, sigma, d
     if len(groups) > max_groups:                                     # cap the cost: brightest voxels first
         wg = np.bincount(inv, weights=w_stars, minlength=len(ukey))
         groups = sorted(groups, key=lambda g: -wg[g])[:max_groups]
-    start = np.array([rel_stars[inv == g].mean(0) for g in groups])
+    cnt = np.bincount(inv, minlength=len(ukey))                     # voxel-mean star positions, one pass (2026-11-27)
+    gsum = np.stack([np.bincount(inv, weights=rel_stars[:, q], minlength=len(ukey)) for q in range(3)], 1)
+    start = gsum[groups] / cnt[groups, None]
     ends = r200 * dirs                                               # (npix, 3)
     nstep = int(np.ceil(2 * r200 / (0.5 * dv)))
     f = (np.arange(nstep) + 0.5) / nstep

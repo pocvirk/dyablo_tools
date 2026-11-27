@@ -2,7 +2,7 @@
 
 Halos: fof_dyablo (Roy & Rasera pFoF adapted to dyablo, github.com/pocvirk/halo_finder_dyablo), run here on the
 snapshot particle file if its catalogue is not there yet. Stars are attached to halos within R200 (dbtg.associate_star_halo2),
-magnitudes come from the BPASS v2.2.1 tables (dbtg.computeallmags), and the LF / CSFRD / halo SFH plots are dbtg's.
+magnitudes come from the BPASS v2.2.1 tables (dbtg.computeallmags; the run's own table when it is in REDS_src_files), and the LF / CSFRD / halo SFH plots are dbtg's.
 dyablo-specific additions: stellar mass - halo mass relation, the ionizing escape fraction through the R200 sphere
 (needs the fx_rad/fy_rad/fz_rad fields in the snapshot), and gas inflow / outflow rates through 0.5 and 1 R200 (flows.py;
 needs rho_v in the snapshot or the checkpoint of the same iteration).
@@ -20,7 +20,19 @@ from scipy.spatial import cKDTree
 from .run import MPC, MYR, MP
 from . import flows
 from . import raytrace
+from . import parallel
 from .rc import dashboard_tools_galaxies as dbtg
+
+# Stellar emission tables of the REDS runs (2026-11-20). A run whose [rad] emissivity_file is in this directory gets its UV
+# magnitudes from the same table (same IMF / M_max as its ionizing emission); older runs keep dbtg's default SSP M_max=100 table.
+REDS_SRC_DIR = "/lustre/orion/ast031/proj-shared/pocvirk/CoDaIII/prod_sr/pocvirk/dyablo/28102026/REDS_src_files"
+
+
+def mag_table(run):
+    f = getattr(run, "emissivity_file", None) if getattr(run, "source_model", None) == "bpass" else None
+    if f and os.path.dirname(os.path.realpath(f)) == os.path.realpath(REDS_SRC_DIR):
+        return f
+    return None
 
 FOF_IN = """{root}
 DY
@@ -79,30 +91,49 @@ def cell_tree(run, grid_file):
     return cc, cKDTree(cc, boxsize=run.lbox_mpc * (1 + 1e-12))
 
 
+def _fesc_r200_one(k, d, L, cc, tree, centres, r200, ndot_int, conv):
+    r = r200[k]
+    w = max(2 * d["dx"][tree.query(centres[k])[1]], 0.25 * r)
+    idx = np.array(tree.query_ball_point(centres[k], r + w), dtype=int)
+    if idx.size == 0:
+        return np.nan
+    dr = (cc[idx] - centres[k] + 0.5 * L) % L - 0.5 * L
+    rr = np.sqrt(np.sum(dr**2, axis=1))
+    sh = rr >= r
+    i, dr, rr = idx[sh], dr[sh], rr[sh]
+    fr = (d["fx_rad"][i] * dr[:, 0] + d["fy_rad"][i] * dr[:, 1] + d["fz_rad"][i] * dr[:, 2]) / rr
+    return np.sum(fr * d["vol"][i]) / w * conv / ndot_int[k]
+
+
 def fesc_r200(run, grid_file, aexp, centres, r200, ndot_int, cc, tree):
-    """outgoing ionizing photon rate through the shell [R200, R200+w] / intrinsic rate, per halo."""
+    """outgoing ionizing photon rate through the shell [R200, R200+w] / intrinsic rate, per halo.
+    2026-11-27: halos in parallel (parallel.pmap)."""
     d = run.read_grid(grid_file, ["fx_rad", "fy_rad", "fz_rad"])
     L = run.lbox_mpc
     out = np.full(len(r200), np.nan)
     conv = MPC**3 / MYR / aexp**2 * (run.l_unit / MPC) / (run.t_unit / MYR)   # code flux x Mpc^3 / Mpc -> photons/s
-    for k in np.where(ndot_int > 0)[0]:
-        r = r200[k]
-        w = max(2 * d["dx"][tree.query(centres[k])[1]], 0.25 * r)
-        idx = np.array(tree.query_ball_point(centres[k], r + w), dtype=int)
-        if idx.size == 0:
-            continue
-        dr = (cc[idx] - centres[k] + 0.5 * L) % L - 0.5 * L
-        rr = np.sqrt(np.sum(dr**2, axis=1))
-        sh = rr >= r
-        i, dr, rr = idx[sh], dr[sh], rr[sh]
-        fr = (d["fx_rad"][i] * dr[:, 0] + d["fy_rad"][i] * dr[:, 1] + d["fz_rad"][i] * dr[:, 2]) / rr
-        out[k] = np.sum(fr * d["vol"][i]) / w * conv / ndot_int[k]
+    res = parallel.pmap(_fesc_r200_one, np.where(ndot_int > 0)[0], (d, L, cc, tree, centres, r200, ndot_int, conv),
+                        cost=r200**3)
+    for k, v in res.items():
+        out[k] = v
     return out
+
+
+def _fesc_rt_one(k, d, nhi, L, dxc, tocm, sig, dirs, cc, tree, centres, r200, spos, ndot_star, allstarinds):
+    ii = np.asarray(allstarinds[k], dtype=int)
+    dx0 = d["dx"][tree.query(centres[k])[1]]
+    half = r200[k] + 2 * dx0
+    idx = np.array(tree.query_ball_point(centres[k], np.sqrt(3) * half + dxc), dtype=int)
+    rc = (cc[idx] - centres[k] + 0.5 * L) % L - 0.5 * L
+    rs = (spos[ii] - centres[k] + 0.5 * L) % L - 0.5 * L
+    return raytrace.fesc_halo(rc * tocm, d["dx"][idx] * tocm, nhi[idx], rs * tocm, ndot_star[ii],
+                              r200[k] * tocm, sig, dirs, half=half * tocm)[0]
 
 
 def fesc_raytrace(run, grid_file, aexp, cc, tree, centres, r200, spos, ndot_star, allstarinds, nside=12):
     """ray-traced photon-weighted fesc through R200 per halo (raytrace.py): HEALPix control points on the R200 sphere,
-    transmission exp(-sigma_N N_HI) from every star, weighted by the stars' photon rates."""
+    transmission exp(-sigma_N N_HI) from every star, weighted by the stars' photon rates.
+    2026-11-27: halos in parallel (parallel.pmap), largest first."""
     d = run.read_grid(grid_file, ["rho", "rho_HII"])
     nhi = np.maximum(d["rho"] - d["rho_HII"], 0) / MP / aexp**3 * 1e-6          # physical cm^-3 (H only, as dyablo)
     tocm = aexp * MPC * 100                                                    # comoving Mpc -> physical cm
@@ -111,17 +142,11 @@ def fesc_raytrace(run, grid_file, aexp, cc, tree, centres, r200, spos, ndot_star
     L = run.lbox_mpc
     dxc = run.lbox_mpc / (run.bx * 2.0**d["level"].min())
     out = np.full(len(r200), np.nan)
-    for k, ii in enumerate(allstarinds):
-        ii = np.asarray(ii, dtype=int)
-        if ii.size == 0 or ndot_star[ii].sum() <= 0:
-            continue
-        dx0 = d["dx"][tree.query(centres[k])[1]]
-        half = r200[k] + 2 * dx0
-        idx = np.array(tree.query_ball_point(centres[k], np.sqrt(3) * half + dxc), dtype=int)
-        rc = (cc[idx] - centres[k] + 0.5 * L) % L - 0.5 * L
-        rs = (spos[ii] - centres[k] + 0.5 * L) % L - 0.5 * L
-        out[k], _ = raytrace.fesc_halo(rc * tocm, d["dx"][idx] * tocm, nhi[idx], rs * tocm, ndot_star[ii],
-                                       r200[k] * tocm, sig, dirs, half=half * tocm)
+    ks = [k for k, ii in enumerate(allstarinds) if len(ii) > 0 and ndot_star[np.asarray(ii, dtype=int)].sum() > 0]
+    res = parallel.pmap(_fesc_rt_one, ks, (d, nhi, L, dxc, tocm, sig, dirs, cc, tree, centres, r200, spos, ndot_star,
+                                           allstarinds), cost=r200**3)
+    for k, v in res.items():
+        out[k] = v
     return out
 
 
@@ -156,7 +181,7 @@ def analyse_snapshot(run, it, grid_file, particle_file, outdir, plotdir, simname
     allstarinds, hind = dbtg.associate_star_halo2(xs, ys, zs, hx, hy, hz, hmass, boxh, Minf=minf * u.Msun)
     hm = hmass[hind]
     dbtg.plotSFR_vs_z_M(hm, allstarinds, sage * u.Myr, sm_init, cuage, z, dir=plotdir, simname=simname)
-    mags, _, mstar = dbtg.computeallmags(smass, sage, starZ, allstarinds, initial_mass=sm_init)
+    mags, _, mstar = dbtg.computeallmags(smass, sage, starZ, allstarinds, initial_mass=sm_init, mag_file=mag_table(run))
     dbtg.plot_LF(mags[mags > -99], z, boxh, run.H0, z, dir=plotdir, simname=simname)
 
     # escape fractions through R200
@@ -308,7 +333,7 @@ def plot_smhm_fesc(cat, z, run, plotdir, simname):
     f = np.isfinite(fesc)
     if f.any():
         glob_f = np.sum(fesc[f] * ndot[f]) / np.sum(ndot[f])
-        ax[1].semilogx(mh[f], np.clip(fesc[f], -0.1, 1.2), ".", ms=4, alpha=0.6, label=simname)
+        ax[1].loglog(mh[f], np.clip(fesc[f], 1e-5, 1.2), ".", ms=4, alpha=0.6, label=simname + " (< 1e-5 shown at 1e-5)")
         fm = []
         for lo, hi in zip(bins[:-1], bins[1:]):
             k = f & (mh >= lo) & (mh < hi)
@@ -319,14 +344,14 @@ def plot_smhm_fesc(cat, z, run, plotdir, simname):
         ax[1].text(0.5, 0.5, "no RT flux fields in snapshot", ha="center", transform=ax[1].transAxes)
     if cat.shape[1] > 15 and np.isfinite(cat[:, 15]).any():
         frt = cat[:, 15]; g_ = np.isfinite(frt) & (ndot > 0)
-        ax[1].semilogx(mh[g_], frt[g_], "x", ms=4, color="C4", alpha=0.6, label="ray-traced (HEALPix, R200)")
+        ax[1].loglog(mh[g_], np.clip(frt[g_], 1e-5, 1.2), "x", ms=4, color="C4", alpha=0.6, label="ray-traced (HEALPix, R200)")
         fm = []
         for lo, hi in zip(bins[:-1], bins[1:]):
             k = g_ & (mh >= lo) & (mh < hi)
             fm.append(np.sum(frt[k] * ndot[k]) / np.sum(ndot[k]) if k.any() else np.nan)
         glob_rt = np.sum(frt[g_] * ndot[g_]) / np.sum(ndot[g_])
         ax[1].semilogx(c, fm, "-s", color="C4", ms=4, label=f"ray-traced photon-weighted (global {glob_rt:.3f})")
-    ax[1].set_ylim(-0.1, 1.2)
+    ax[1].set_ylim(5e-6, 1.5); ax[1].set_yscale("log")
     ax[1].set_xlabel(r"$M_h$ [M$_\odot$]"); ax[1].set_ylabel(r"$f_{\rm esc}(R_{200})$")
     ax[1].set_title(f"ionizing escape fraction z={z:.2f}"); ax[1].legend(fontsize=8); ax[1].grid(alpha=0.3)
     plt.figure(fig.number)
